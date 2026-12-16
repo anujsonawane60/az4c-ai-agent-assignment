@@ -9,11 +9,12 @@ from __future__ import annotations
 import datetime as dt
 
 from .. import policy
-from ..state import AgentResult, Depth, Evidence, Finding
+from ..state import DEEP, AgentResult, Depth, Evidence, Finding
 from ..tools import ToolContext, db
+from . import reasoning
 
 
-def check(ctx: ToolContext, ev: Evidence, depth: Depth) -> AgentResult:
+def check(ctx: ToolContext, ev: Evidence, depth: Depth, llm=None) -> AgentResult:
     out = AgentResult(agent="risk_fraud")
     inv = db.get_invoice(ctx, ev.invoice_id)
     if inv is None:
@@ -26,6 +27,14 @@ def check(ctx: ToolContext, ev: Evidence, depth: Depth) -> AgentResult:
     _duplicate(ctx, out, inv, invoice_date, total)
     _blocked(ctx, out, inv, vendor)
     _bank_change(ctx, out, inv, vendor, invoice_date, total)
+
+    if depth == DEEP and llm is not None and llm.available:
+        review = reasoning.review_findings(
+            llm, agent="risk_fraud", facts=out.detail,
+            findings=[f.as_dict() for f in out.findings])
+        if review is not None and (not review.agrees or review.concerns):
+            out.notes.append("Review of the fraud checks: " + "; ".join(
+                review.concerns or [review.notes]))
     return out
 
 

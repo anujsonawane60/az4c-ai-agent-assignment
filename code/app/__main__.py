@@ -41,9 +41,10 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", REPO_DIR))
 from . import engine, scoring  # noqa: E402  (imported after .env is loaded)
 
 
-def run_case(case: dict, auto_approve: bool) -> dict:
+def run_case(case: dict, auto_approve: bool, use_llm: bool = True) -> dict:
     """Run one case end to end and return its result (format: ../schema/result.schema.json)."""
-    return engine.run_case(case, auto_approve=auto_approve, data_dir=str(DATA_DIR))
+    return engine.run_case(case, auto_approve=auto_approve, data_dir=str(DATA_DIR),
+                           use_llm=use_llm)
 
 
 def approve(run_id: str, action: str) -> None:
@@ -61,7 +62,7 @@ def score_case(result: dict, expected: dict) -> float:
 
 def cmd_run(args) -> None:
     case = json.loads(Path(args.case).read_text(encoding="utf-8"))
-    result = run_case(case, args.auto_approve)
+    result = run_case(case, args.auto_approve, use_llm=not args.no_llm)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -78,7 +79,7 @@ def cmd_eval(args) -> None:
         expected = json.loads((expected_dir / case_file.name).read_text(encoding="utf-8"))
         result = None
         try:
-            result = run_case(case, auto_approve=True)
+            result = run_case(case, auto_approve=True, use_llm=not args.no_llm)
             out = CODE_DIR / "out" / case_file.name
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -110,10 +111,14 @@ def main() -> None:
     p.add_argument("--case", required=True, help="case JSON file")
     p.add_argument("--out", required=True, help="where to write the result JSON")
     p.add_argument("--auto-approve", action="store_true", help="approve at the approval step without waiting")
+    p.add_argument("--no-llm", action="store_true",
+                   help="deterministic rule layer only, no model calls (regression baseline)")
     p.set_defaults(func=cmd_run)
 
     p = sub.add_parser("eval", help="run every case in a folder and print the score")
     p.add_argument("--cases", required=True, help="folder of case JSON files")
+    p.add_argument("--no-llm", action="store_true",
+                   help="deterministic rule layer only, no model calls (regression baseline)")
     p.set_defaults(func=cmd_eval)
 
     p = sub.add_parser("approve", help="resume a paused run")

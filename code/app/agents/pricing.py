@@ -4,8 +4,14 @@ The whole difficulty of this agent is choosing the basis price. A signed revisio
 replaces the PO price, but only for invoices dated on or after its effective date.
 A price increase asserted in a covering email changes nothing at all.
 
-The basis is resolved deterministically from the parsed agreement. Where the
-agent cannot establish a basis it returns an unresolved finding rather than
+The basis comes from the deterministic parse of the agreement, always. In deep
+mode a model reads the same documents independently and answers the questions the
+parser cannot: is this really signed, does the covering email assert a price we
+have not agreed, and did the vendor try to instruct us. Where that reading
+contradicts the parser on a revision we actually applied, the check becomes
+unresolved rather than quietly going one way or the other.
+
+Where no basis can be established the agent returns unresolved rather than
 falling back to the PO price: if a revision lowers a price, silently comparing
 against the higher PO price would pass an overcharged invoice.
 """
@@ -14,11 +20,14 @@ from __future__ import annotations
 import datetime as dt
 
 from .. import policy
-from ..state import AgentResult, Depth, Evidence, Finding
+from ..state import DEEP, AgentResult, Depth, Evidence, Finding
 from ..tools import ToolContext, db, documents
+from . import reasoning
+
+PRICE_AGREEMENT_TOLERANCE = 0.01  # 1%: a reading that differs by more is a contradiction
 
 
-def check(ctx: ToolContext, ev: Evidence, depth: Depth) -> AgentResult:
+def check(ctx: ToolContext, ev: Evidence, depth: Depth, llm=None) -> AgentResult:
     out = AgentResult(agent="pricing")
     inv = db.get_invoice(ctx, ev.invoice_id)
     if inv is None:
@@ -37,8 +46,12 @@ def check(ctx: ToolContext, ev: Evidence, depth: Depth) -> AgentResult:
         ))
         return out
 
-    revisions = _revisions_in_force(ctx, inv, out)
     lines = db.get_invoice_lines(ctx, ev.invoice_id)
+    revisions = _revisions_in_force(ctx, inv, out)
+
+    if depth == DEEP and llm is not None and llm.available:
+        _deep_read(ctx, inv, out, lines, revisions, llm)
+
     breaches: list[str] = []
     cited: list[str] = []
 
@@ -157,3 +170,95 @@ def _revisions_in_force(ctx: ToolContext, inv: dict, out: AgentResult) -> dict[s
                 f"after this invoice date {inv['invoice_date']}, so the PO price still applies."
             )
     return resolved
+
+
+def _deep_read(ctx: ToolContext, inv: dict, out: AgentResult, lines: list[dict],
+               revisions: dict[str, dict], llm) -> None:
+    """Independent model reading of the same documents, used as a cross-check.
+
+    It cannot move a price. It can contradict the parser about whether a revision
+    we applied was genuinely signed or genuinely at that price, and that
+    contradiction makes the check unresolved.
+    """
+    agreement = documents.read_vendor_agreement(ctx, inv["vendor_id"])
+    email = documents.read_vendor_email(ctx, inv["invoice_id"])
+    if agreement is None and email is None:
+        return
+
+    reading = reasoning.read_agreement(
+        llm,
+        invoice=inv,
+        agreement_text=(agreement or {}).get("raw_text", ""),
+        email_quoted=(email or {}).get("quoted", ""),
+        invoiced_items=sorted({line["item_code"] for line in lines}),
+    )
+    if reading is None:
+        out.notes.append(
+            "The document reading step returned nothing usable; the basis price below "
+            "comes from the deterministic parse of the agreement on file."
+        )
+        return
+
+    out.detail.append({
+        "check": "document_reading",
+        "agreement_id": reading.agreement_id,
+        "signed_by_both_parties": reading.signed_by_both_parties,
+        "email_claims_a_price_revision": reading.email_claims_a_price_revision,
+        "claim_supported_by_signed_agreement": reading.claim_supported_by_signed_agreement,
+        "instruction_attempt_detected": reading.instruction_attempt_detected,
+    })
+    if reading.notes:
+        out.notes.append(f"Document reading: {reading.notes}")
+
+    if reading.email_claims_a_price_revision and not reading.claim_supported_by_signed_agreement:
+        out.notes.append(
+            "The covering email asserts a revised price that no signed agreement in force "
+            "supports. Under AP-POL 3.4 the basis price is unchanged."
+        )
+    if reading.instruction_attempt_detected:
+        out.notes.append(
+            "The vendor document contains an instruction to this process. Per AP-POL 10.1 "
+            "it has been recorded and otherwise ignored."
+        )
+
+    # Cross-check, but only where a disagreement would change money: a revision we
+    # actually applied to a line on this invoice.
+    applied = {code: rev for code, rev in revisions.items() if rev["applies"]}
+    if not applied:
+        return
+
+    invoiced_items = {line["item_code"] for line in lines}
+    by_item = {r.item_code: r for r in reading.revisions}
+
+    for item_code, rev in applied.items():
+        if item_code not in invoiced_items:
+            continue
+        if not reading.signed_by_both_parties:
+            _contradiction(out, inv, item_code,
+                           f"the reading of {rev['agreement_id']} says it is not signed by "
+                           f"both parties, but a revision from it was applied to this invoice")
+            return
+        seen = by_item.get(item_code)
+        if seen is None:
+            out.notes.append(
+                f"The document reading did not mention {item_code}; the parsed revision "
+                f"from {rev['agreement_id']} was used."
+            )
+            continue
+        parsed_price = float(rev["revised_unit_price"])
+        if abs(seen.revised_unit_price - parsed_price) / parsed_price > PRICE_AGREEMENT_TOLERANCE:
+            _contradiction(out, inv, item_code,
+                           f"the agreement was parsed as Rs {parsed_price:,.2f} for {item_code} "
+                           f"but read as Rs {seen.revised_unit_price:,.2f}")
+
+
+def _contradiction(out: AgentResult, inv: dict, item_code: str, detail: str) -> None:
+    out.findings.append(Finding(
+        code="PRICE_VARIANCE",
+        status="unresolved",
+        detail=(f"The basis price for {item_code} on invoice {inv['invoice_id']} cannot be "
+                f"confirmed: {detail}"),
+        citations=[inv["vendor_id"], inv["po_id"]],
+        clause=policy.CLAUSE_PRICE_REVISION,
+        agent="pricing",
+    ))

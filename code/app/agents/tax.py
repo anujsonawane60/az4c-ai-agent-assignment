@@ -10,11 +10,12 @@ when the PO or the GRN is missing.
 from __future__ import annotations
 
 from .. import policy
-from ..state import AgentResult, Depth, Evidence, Finding
+from ..state import DEEP, AgentResult, Depth, Evidence, Finding
 from ..tools import ToolContext, db
+from . import reasoning
 
 
-def check(ctx: ToolContext, ev: Evidence, depth: Depth) -> AgentResult:
+def check(ctx: ToolContext, ev: Evidence, depth: Depth, llm=None) -> AgentResult:
     out = AgentResult(agent="tax")
     inv = db.get_invoice(ctx, ev.invoice_id)
     if inv is None:
@@ -80,4 +81,12 @@ def check(ctx: ToolContext, ev: Evidence, depth: Depth) -> AgentResult:
             clause=policy.CLAUSE["GST_MISMATCH"],
             agent="tax",
         ))
+
+    if depth == DEEP and llm is not None and llm.available:
+        review = reasoning.review_findings(
+            llm, agent="tax", facts=out.detail,
+            findings=[f.as_dict() for f in out.findings])
+        if review is not None and (not review.agrees or review.concerns):
+            out.notes.append("Review of the GST checks: " + "; ".join(
+                review.concerns or [review.notes]))
     return out

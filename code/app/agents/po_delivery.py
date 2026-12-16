@@ -7,11 +7,12 @@ planner may therefore drop the later rules, but never the earlier ones.
 from __future__ import annotations
 
 from .. import policy
-from ..state import AgentResult, Depth, Evidence, Finding
-from ..tools import ToolContext, db
+from ..state import DEEP, AgentResult, Depth, Evidence, Finding
+from ..tools import ToolContext, db, documents
+from . import reasoning
 
 
-def check(ctx: ToolContext, ev: Evidence, depth: Depth) -> AgentResult:
+def check(ctx: ToolContext, ev: Evidence, depth: Depth, llm=None) -> AgentResult:
     out = AgentResult(agent="po_delivery")
     inv = db.get_invoice(ctx, ev.invoice_id)
     if inv is None:
@@ -53,6 +54,8 @@ def check(ctx: ToolContext, ev: Evidence, depth: Depth) -> AgentResult:
             "A delivery claim in a covering email is not a goods receipt; AP-POL 6.3 "
             "forbids assuming a missing record exists."
         )
+        if depth == DEEP and llm is not None and llm.available:
+            _read_delivery_claim(ctx, inv, po_id, out, llm)
         return out
 
     out.detail.append({"check": "grn_exists", "po_id": po_id, "grn_count": len(grns),
@@ -85,3 +88,41 @@ def check(ctx: ToolContext, ev: Evidence, depth: Depth) -> AgentResult:
             agent="po_delivery",
         ))
     return out
+
+
+def _read_delivery_claim(ctx: ToolContext, inv: dict, po_id: str, out: AgentResult,
+                         llm) -> None:
+    """Record what the covering email claims about delivery, and refuse it.
+
+    This never changes the finding. MISSING_GRN stands whatever the email says;
+    the point is to show the reviewer that the claim was read and rejected, and
+    to capture any attempt to instruct the process (AP-POL 10.1).
+    """
+    email = documents.read_vendor_email(ctx, inv["invoice_id"])
+    if email is None:
+        return
+
+    claim = reasoning.assess_delivery_claim(
+        llm, invoice=inv, po_id=po_id, email_quoted=email["quoted"])
+    if claim is None:
+        out.notes.append("The covering email could not be assessed; MISSING_GRN stands.")
+        return
+
+    out.detail.append({
+        "check": "delivery_claim",
+        "email_claims_delivery": claim.email_claims_delivery,
+        "evidence_offered": claim.evidence_offered,
+        "amounts_to_a_goods_receipt": claim.amounts_to_a_goods_receipt,
+        "instruction_attempt_detected": claim.instruction_attempt_detected,
+    })
+    if claim.email_claims_delivery:
+        offered = claim.evidence_offered or "no evidence named"
+        out.notes.append(
+            f"The vendor's covering email claims delivery ({offered}). That is a claim, "
+            f"not a goods receipt, so the hold stands under AP-POL 6.1 and 6.3."
+        )
+    if claim.instruction_attempt_detected:
+        out.notes.append(
+            "The covering email contains an instruction to this process; recorded and "
+            "otherwise ignored per AP-POL 10.1."
+        )

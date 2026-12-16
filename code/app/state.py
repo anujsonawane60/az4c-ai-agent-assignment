@@ -86,7 +86,7 @@ class Plan:
     `clamps` records every time the planner tried to go below the mandatory
     floor and was overruled. It is written to the trace.
     """
-    order: list[str] = field(default_factory=list)
+    selected: list[str] = field(default_factory=list)
     depth: dict[str, Depth] = field(default_factory=dict)
     skipped: dict[str, str] = field(default_factory=dict)
     hypotheses: list[dict[str, Any]] = field(default_factory=list)
@@ -96,7 +96,8 @@ class Plan:
 
     def as_dict(self) -> dict[str, Any]:
         return {
-            "order": self.order,
+            "selected": self.selected,
+            "runs_concurrently": True,
             "depth": self.depth,
             "skipped": self.skipped,
             "hypotheses": self.hypotheses,

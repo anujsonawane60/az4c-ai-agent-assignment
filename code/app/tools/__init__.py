@@ -12,14 +12,23 @@ Tools are read-only. The SQLite connection is opened in read-only mode so that
 """
 from __future__ import annotations
 
+import contextvars
 import functools
 import os
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
 
 REGISTRY: dict[str, dict[str, Any]] = {}
+
+# Which agent is calling. The graph runs specialists concurrently, so the call log
+# would otherwise interleave with no way to attribute a read to the agent that made
+# it. LangGraph runs each node in a copied context, so a ContextVar set inside a
+# node stays isolated to that node.
+CURRENT_AGENT: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "current_agent", default="orchestrator")
 
 
 def tool(name: str, description: str) -> Callable:
@@ -35,13 +44,15 @@ def tool(name: str, description: str) -> Callable:
                 out = fn(ctx, *args, **kwargs)
             except Exception as exc:  # recorded, then re-raised for the agent to turn into a Finding
                 ctx.calls.append({
-                    "tool": name, "args": _describe(args, kwargs),
+                    "agent": CURRENT_AGENT.get(), "tool": name,
+                    "args": _describe(args, kwargs),
                     "ms": round((time.perf_counter() - started) * 1000, 2),
                     "error": f"{type(exc).__name__}: {exc}",
                 })
                 raise
             ctx.calls.append({
-                "tool": name, "args": _describe(args, kwargs),
+                "agent": CURRENT_AGENT.get(), "tool": name,
+                "args": _describe(args, kwargs),
                 "ms": round((time.perf_counter() - started) * 1000, 2),
                 "rows": _size(out),
             })
@@ -72,7 +83,10 @@ class ToolContext:
         self.citations: set[str] = set()
         self.numbers: list[float] = []
         self.calls: list[dict[str, Any]] = []
-        self._con: sqlite3.Connection | None = None
+        # The graph runs parallel branches in worker threads and SQLite connections
+        # are bound to the thread that opened them, so each thread gets its own.
+        self._local = threading.local()
+        self._opened: list[sqlite3.Connection] = []
 
     # -- data pack locations -------------------------------------------------
     @property
@@ -85,19 +99,26 @@ class ToolContext:
 
     @property
     def con(self) -> sqlite3.Connection:
-        if self._con is None:
+        con = getattr(self._local, "con", None)
+        if con is None:
             if not self.db_path.is_file():
                 raise FileNotFoundError(
                     f"ap.sqlite not found at {self.db_path}. Set DATA_DIR to the data pack folder."
                 )
-            self._con = sqlite3.connect(f"{self.db_path.as_uri()}?mode=ro", uri=True)
-            self._con.row_factory = sqlite3.Row
-        return self._con
+            con = sqlite3.connect(f"{self.db_path.as_uri()}?mode=ro", uri=True)
+            con.row_factory = sqlite3.Row
+            self._local.con = con
+            self._opened.append(con)
+        return con
 
     def close(self) -> None:
-        if self._con is not None:
-            self._con.close()
-            self._con = None
+        for con in self._opened:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+        self._opened.clear()
+        self._local = threading.local()
 
     # -- ledger --------------------------------------------------------------
     def cite(self, *ids: str | None) -> None:
